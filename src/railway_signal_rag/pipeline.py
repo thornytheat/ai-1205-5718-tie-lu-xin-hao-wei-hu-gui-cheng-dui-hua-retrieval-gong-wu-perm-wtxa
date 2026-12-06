@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Sequence
 
-from .core.signal_db import read_json_file, resolve_writable_state_dir
+from .core.signal_db import read_json_file, resolve_writable_state_dir, stable_sha256
 from .depot_acl_pruner import (
     AclEffect,
     AclPolicyRule,
@@ -38,6 +38,15 @@ from .signal_hybrid_ranker import (
     SignalHybridRankerService,
 )
 from .signal_rag_journal import SignalRagJournalService
+from .signal_rag_journal.contracts import (
+    BASIS_TEXT_CORRECTED,
+    CitationBasisBinding,
+    CitationBasisState,
+    RECHECK_CARRY_FORWARD,
+    RECHECK_REQUIRED,
+    RECHECK_STALE_DURING_REVIEW,
+    VERDICT_LABELS_ZH,
+)
 from .techrule_ttl_filter import (
     RevisionChainStatus,
     RuleRevisionRecord,
@@ -284,6 +293,20 @@ class SignalRagEngine:
         )
 
         cited_ids = tuple(dict.fromkeys(c.rule_id for c in sheet.citations))
+        citation_bindings = tuple(
+            CitationBasisBinding(
+                voucher_id="",  # rebound to the generated voucher_id inside the journal service
+                rule_id=rid,
+                ordinal=idx,
+                row_version=rules_by_id[rid].row_version,
+                revision_number=rules_by_id[rid].revision_number,
+                status=rules_by_id[rid].status,
+                effective_from=rules_by_id[rid].effective_from,
+                effective_to=rules_by_id[rid].effective_to,
+                raw_text_sha256=stable_sha256(rules_by_id[rid].raw_text),
+            )
+            for idx, rid in enumerate(cited_ids)
+        )
         voucher = self.journal.log_voucher(
             session_id=session_id,
             operator_id=cred.operator_id,
@@ -295,6 +318,7 @@ class SignalRagEngine:
             calibration_ece=rank_resp.calibration.ece,
             cited_rule_ids=cited_ids,
             status=sheet.status,
+            citation_bindings=citation_bindings,
         )
 
         return {
@@ -384,6 +408,358 @@ class SignalRagEngine:
             "invalidated_modules": list(outcome.invalidated_modules),
             "epoch_snapshot": asdict(outcome.snapshot),
             "propagation": asdict(outcome.propagation) if outcome.propagation else None,
+        }
+
+    # ------------------------------------------------------------------
+    # Voucher handover re-review (凭证复查)
+    # ------------------------------------------------------------------
+
+    def _current_basis_states(self) -> tuple[CitationBasisState, ...]:
+        """Snapshot the authoritative current clause fingerprints for re-review adjudication."""
+        rules, _, _ = self.versioner.get_snapshot()
+        return tuple(
+            CitationBasisState(
+                rule_id=r.rule_id,
+                row_version=r.row_version,
+                revision_number=r.revision_number,
+                status=r.status,
+                effective_from=r.effective_from,
+                effective_to=r.effective_to,
+                raw_text_sha256=stable_sha256(r.raw_text),
+            )
+            for r in rules
+        )
+
+    def recheck_voucher(
+        self,
+        voucher_id: str,
+        reviewer_id: str = "OP-HANDOVER",
+        recheck_id: str | None = None,
+        as_of_utc: str | None = None,
+    ) -> dict[str, Any]:
+        """Run one idempotent handover re-check for a voucher against the current rule epoch."""
+        _, _, snapshot = self.versioner.get_snapshot()
+        basis = self._current_basis_states()
+        conclusion = self.journal.recheck_voucher(
+            voucher_id,
+            reviewer_id,
+            recheck_id=recheck_id,
+            current_revision_epoch_hash=snapshot.revision_epoch_hash,
+            current_policy_epoch_hash=snapshot.policy_epoch_hash,
+            current_basis=basis,
+            as_of_utc=as_of_utc,
+        )
+        readback = self.journal.read_voucher_recheck(
+            voucher_id,
+            current_revision_epoch_hash=snapshot.revision_epoch_hash,
+            current_policy_epoch_hash=snapshot.policy_epoch_hash,
+            current_basis=basis,
+            as_of_utc=as_of_utc,
+        )
+        return {
+            "conclusion": asdict(conclusion),
+            "readback": asdict(readback),
+            "verdict_label_zh": VERDICT_LABELS_ZH.get(conclusion.verdict, conclusion.verdict),
+        }
+
+    def read_voucher_recheck(self, voucher_id: str, as_of_utc: str | None = None) -> dict[str, Any]:
+        """Read back a voucher's re-review trail with live epoch freshness adjudication."""
+        _, _, snapshot = self.versioner.get_snapshot()
+        return asdict(
+            self.journal.read_voucher_recheck(
+                voucher_id,
+                current_revision_epoch_hash=snapshot.revision_epoch_hash,
+                current_policy_epoch_hash=snapshot.policy_epoch_hash,
+                current_basis=self._current_basis_states(),
+                as_of_utc=as_of_utc,
+            )
+        )
+
+    # Facade aliases for alternate call naming (methods referenced below are all defined
+    # above or via the alias block at the end of this re-review section).
+    review_voucher = recheck_voucher
+    get_recheck_conclusion = read_voucher_recheck
+
+    def add_voucher_supplement(
+        self,
+        voucher_id: str,
+        submitter_id: str,
+        evidence_kind: str,
+        title: str,
+        *,
+        artifact_ref: str | None = None,
+        content_sha256: str | None = None,
+        note: str = "",
+        received_at_utc: str | None = None,
+    ) -> dict[str, Any]:
+        """Append late supplementary evidence; the original issuance basis stays frozen."""
+        rec = self.journal.add_evidence_supplement(
+            voucher_id,
+            submitter_id=submitter_id,
+            evidence_kind=evidence_kind,
+            title=title,
+            artifact_ref=artifact_ref,
+            content_sha256=content_sha256,
+            note=note,
+            received_at_utc=received_at_utc,
+        )
+        return asdict(rec)
+
+    record_supplement = add_voucher_supplement
+
+    def run_handover_recheck_scenario(self) -> dict[str, Any]:
+        """Acceptance script on the shipped samples:
+
+        签发（现有 ZPW-2000A 多轮样本） -> 交班复查判定可沿用 -> 晚到补证不改写依据 ->
+        同一 recheck_id 超时重试不新增结论 -> 复查途中订正规程使中途结论失效 ->
+        订正提交 -> 回读原结论（已失效、不得沿用）-> 新纪元下重新复查判定需换据。
+        """
+        checks: list[dict[str, Any]] = []
+
+        def check(name: str, passed: bool, detail: str = "") -> None:
+            checks.append({"name": name, "passed": bool(passed), "detail": detail})
+
+        dlg = next(d for d in self.sample_dialogues if d.get("session_id") == "DLG-ZPW-MULTITURN-01")
+        turns = [
+            TurnUtterance(turn_index=int(t["turn_index"]), speaker=t["speaker"], text=t["text"])
+            for t in dlg["turns"]
+        ]
+        issue_ts = dlg.get("as_of_utc", "2026-06-15T09:30:00Z")
+
+        issued = self.query_troubleshooting(
+            session_id="HANDOVER-SCENARIO-ISSUE",
+            turns=turns,
+            credential=dlg["credential_id"],
+            as_of_utc=issue_ts,
+        )
+        vid = issued["voucher_id"]
+        cited = list(issued["troubleshooting_sheet"]["cited_rule_ids"])
+        target_id = (
+            "TG-ZPW2000A-2024-R2" if "TG-ZPW2000A-2024-R2" in cited else (cited[0] if cited else "TG-ZPW2000A-2024-R2")
+        )
+        check(
+            "01_issue_from_existing_sample",
+            issued["troubleshooting_sheet"]["status"] == "VERIFIED" and target_id in cited,
+            f"voucher={vid} cited={cited}",
+        )
+
+        rules, _, snap_before = self.versioner.get_snapshot()
+        target = next(r for r in rules if r.rule_id == target_id)
+        states_before = self._current_basis_states()
+
+        carry_recheck_id = f"RC-HANDOVER-CARRY-{vid}"
+        carry = self.journal.recheck_voucher(
+            vid,
+            "OP-BJN-202",
+            recheck_id=carry_recheck_id,
+            current_revision_epoch_hash=snap_before.revision_epoch_hash,
+            current_policy_epoch_hash=snap_before.policy_epoch_hash,
+            current_basis=states_before,
+            as_of_utc=issue_ts,
+        )
+        check(
+            "02_first_recheck_carries_forward",
+            carry.verdict == RECHECK_CARRY_FORWARD and carry.reusable and carry.valid,
+            carry.detail,
+        )
+
+        # Late-arriving supplement must be recorded but must not rewrite the issuance basis.
+        basis_before = self.journal.get_voucher(vid)
+        bindings_before = self.journal.list_citation_bindings(vid)
+        supp = self.journal.add_evidence_supplement(
+            vid,
+            submitter_id=dlg["credential_id"],
+            evidence_kind="MONITOR_CURVE_EXPORT",
+            title="2104AG 衰耗盘轨出采样曲线（晚到补证）",
+            artifact_ref="monitor/2104AG_railout_curve_20260615.csv",
+            content_sha256=stable_sha256("2104AG railout curve late supplement payload"),
+            note="晚到的微机监测曲线导出，仅作现场处置留痕，不改写原签发依据。",
+            received_at_utc="2026-06-15T15:40:00Z",
+        )
+        basis_after = self.journal.get_voucher(vid)
+        bindings_after = self.journal.list_citation_bindings(vid)
+        check(
+            "03_late_supplement_keeps_original_basis",
+            basis_before.cited_rule_ids == basis_after.cited_rule_ids
+            and basis_before.revision_epoch_hash == basis_after.revision_epoch_hash
+            and basis_before.policy_epoch_hash == basis_after.policy_epoch_hash
+            and [b.raw_text_sha256 for b in bindings_before]
+            == [b.raw_text_sha256 for b in bindings_after]
+            and len(self.journal.list_evidence_supplements(vid)) == 1,
+            f"supplement={supp.supplement_id}",
+        )
+
+        # Timeout retry of the SAME recheck identity: no new conclusion.
+        carry_retry = self.journal.recheck_voucher(
+            vid,
+            "OP-BJN-202",
+            recheck_id=carry_recheck_id,
+            current_revision_epoch_hash=snap_before.revision_epoch_hash,
+            current_policy_epoch_hash=snap_before.policy_epoch_hash,
+            current_basis=states_before,
+            as_of_utc=issue_ts,
+        )
+        same_carry_rows = [
+            c for c in self.journal.list_recheck_conclusions(vid) if c.recheck_id == carry_recheck_id
+        ]
+        check(
+            "04_timeout_retry_adds_no_conclusion",
+            carry_retry.conclusion_id == carry.conclusion_id
+            and carry_retry.idempotent_replay is True
+            and len(same_carry_rows) == 1,
+            f"conclusion_id={carry.conclusion_id} rows={len(same_carry_rows)}",
+        )
+
+        # Open a second review while the regulation is still at epoch E1 ...
+        mid_recheck_id = f"RC-HANDOVER-MID-{vid}"
+        self.journal.begin_voucher_recheck(
+            vid,
+            "OP-BJN-202",
+            recheck_id=mid_recheck_id,
+            revision_epoch_hash=snap_before.revision_epoch_hash,
+            policy_epoch_hash=snap_before.policy_epoch_hash,
+            started_at_utc="2026-12-06T08:05:00Z",
+        )
+
+        # ... then correct the cited regulation (same rule_id, corrected text + CAS version bump).
+        corrected_text = (
+            target.raw_text
+            + "【2026年订正】轨出1电压判定阈值由240mV订正为235mV，"
+            "红光带逐级分段排查以微机监测轨出采样曲线为准。"
+        )
+        mutation = self.mutate_and_propagate(
+            RuleMutationRequest(
+                target_kind="TECH_RULE",
+                rule_id=target_id,
+                expected_version=target.row_version,
+                new_raw_text=corrected_text,
+                new_title=target.title + "（2026订正）",
+                reason="Handover scenario: 技规条文订正（阈值与采样依据更正）",
+                actor_id="ADMIN-REG-07",
+            )
+        )
+        check(
+            "05_regulation_correction_committed",
+            mutation["accepted"] and mutation["reason_code"] == "OK_MUTATION_COMMITTED",
+            mutation["detail"],
+        )
+
+        rules_after, _, snap_after = self.versioner.get_snapshot()
+        target_after = next(r for r in rules_after if r.rule_id == target_id)
+        states_after = self._current_basis_states()
+        check(
+            "06_correction_advances_version_and_epoch",
+            target_after.row_version == target.row_version + 1
+            and snap_after.revision_epoch_hash != snap_before.revision_epoch_hash
+            and stable_sha256(target_after.raw_text) != stable_sha256(target.raw_text),
+            f"row_version {target.row_version} -> {target_after.row_version}",
+        )
+
+        # Complete the in-flight review against epoch E2: its conclusion must be invalid.
+        mid_conclusion = self.journal.complete_voucher_recheck(
+            mid_recheck_id,
+            current_revision_epoch_hash=snap_after.revision_epoch_hash,
+            current_policy_epoch_hash=snap_after.policy_epoch_hash,
+            current_basis=states_after,
+            as_of_utc="2026-12-06T08:10:00Z",
+            concluded_at_utc="2026-12-06T08:10:00Z",
+        )
+        check(
+            "07_mid_review_update_makes_conclusion_invalid",
+            mid_conclusion.verdict == RECHECK_STALE_DURING_REVIEW
+            and mid_conclusion.valid is False
+            and not mid_conclusion.reusable
+            and "RC_REVISION_EPOCH_CHANGED_DURING_REVIEW" in mid_conclusion.reason_codes,
+            mid_conclusion.detail,
+        )
+
+        # Read back the ORIGINAL carry-forward conclusion under the corrected epoch.
+        readback = self.journal.read_voucher_recheck(
+            vid,
+            current_revision_epoch_hash=snap_after.revision_epoch_hash,
+            current_policy_epoch_hash=snap_after.policy_epoch_hash,
+            current_basis=states_after,
+            as_of_utc="2026-12-06T08:12:00Z",
+        )
+        carry_read_state = next(
+            (s for s in readback.conclusion_states if s.conclusion.recheck_id == carry_recheck_id),
+            None,
+        )
+        target_check = next((c for c in readback.basis_checks if c.rule_id == target_id), None)
+        check(
+            "08_readback_original_conclusion_is_stale",
+            carry_read_state is not None
+            and carry_read_state.currently_valid is False
+            and carry_read_state.effective_verdict == RECHECK_REQUIRED
+            and readback.carry_forward_allowed is False
+            and target_check is not None
+            and target_check.state == BASIS_TEXT_CORRECTED,
+            f"effective={readback.effective_verdict} "
+            f"check_state={target_check.state if target_check else None}",
+        )
+
+        # A brand-new re-review under the corrected epoch must refuse carry-forward.
+        fresh = self.journal.recheck_voucher(
+            vid,
+            "OP-BJN-202",
+            recheck_id=f"RC-HANDOVER-REREVIEW-{vid}",
+            current_revision_epoch_hash=snap_after.revision_epoch_hash,
+            current_policy_epoch_hash=snap_after.policy_epoch_hash,
+            current_basis=states_after,
+            as_of_utc="2026-12-06T08:15:00Z",
+        )
+        check(
+            "09_fresh_recheck_after_correction_requires_new_basis",
+            fresh.verdict == RECHECK_REQUIRED
+            and fresh.valid
+            and not fresh.reusable
+            and any(c.rule_id == target_id and c.state == BASIS_TEXT_CORRECTED for c in fresh.basis_checks),
+            fresh.detail,
+        )
+
+        # Retrying the mid-review id returns the same invalid conclusion, no duplicate.
+        mid_retry = self.journal.complete_voucher_recheck(
+            mid_recheck_id,
+            current_revision_epoch_hash=snap_after.revision_epoch_hash,
+            current_policy_epoch_hash=snap_after.policy_epoch_hash,
+            current_basis=states_after,
+            as_of_utc="2026-12-06T08:10:00Z",
+            concluded_at_utc="2026-12-06T08:10:00Z",
+        )
+        mid_rows = [c for c in self.journal.list_recheck_conclusions(vid) if c.recheck_id == mid_recheck_id]
+        check(
+            "10_mid_review_retry_also_idempotent",
+            mid_retry.conclusion_id == mid_conclusion.conclusion_id
+            and mid_retry.idempotent_replay is True
+            and len(mid_rows) == 1,
+            f"mid_rows={len(mid_rows)}",
+        )
+
+        return {
+            "mode": "handover_recheck_scenario",
+            "scenario_passed": all(c["passed"] for c in checks),
+            "checks": checks,
+            "voucher": {
+                "voucher_id": vid,
+                "session_id": issued["session_id"],
+                "operator_id": issued["operator_id"],
+                "cited_rule_ids": cited,
+                "target_rule_id": target_id,
+                "issued_revision_epoch_hash": issued["epoch_snapshot"]["revision_epoch_hash"],
+            },
+            "epochs": {
+                "before_correction": asdict(snap_before),
+                "after_correction": asdict(snap_after),
+            },
+            "correction_mutation": mutation,
+            "supplement": asdict(supp),
+            "carry_forward_conclusion": asdict(carry),
+            "carry_retry_replay": asdict(carry_retry),
+            "mid_review_conclusion": asdict(mid_conclusion),
+            "mid_retry_replay": asdict(mid_retry),
+            "fresh_recheck_conclusion": asdict(fresh),
+            "readback_after_correction": asdict(readback),
+            "verdict_labels_zh": VERDICT_LABELS_ZH,
         }
 
     def run_demo_suite(self) -> dict[str, Any]:

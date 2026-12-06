@@ -10,9 +10,13 @@ from typing import Sequence
 from ..core.signal_db import atomic_write_json, open_wal_sqlite, stable_sha256
 from .contracts import (
     BasisSheetAuditRecord,
+    CitationBasisBinding,
+    CitationBasisCheck,
+    EvidenceSupplementRecord,
     InvalidationAuditRecord,
     JournalExportSummary,
     ReconciliationResult,
+    VoucherRecheckConclusion,
 )
 
 
@@ -46,6 +50,69 @@ def init_journal_schema(conn: sqlite3.Connection) -> None:
             invalidated_modules_json TEXT NOT NULL,
             reason TEXT NOT NULL
         );
+
+        CREATE TABLE IF NOT EXISTS voucher_citation_bindings (
+            voucher_id TEXT NOT NULL,
+            rule_id TEXT NOT NULL,
+            ordinal INTEGER NOT NULL,
+            row_version INTEGER NOT NULL,
+            revision_number INTEGER NOT NULL,
+            status TEXT NOT NULL,
+            effective_from TEXT NOT NULL,
+            effective_to TEXT,
+            raw_text_sha256 TEXT NOT NULL,
+            PRIMARY KEY (voucher_id, rule_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS voucher_evidence_supplements (
+            supplement_id TEXT PRIMARY KEY,
+            voucher_id TEXT NOT NULL,
+            received_at_utc TEXT NOT NULL,
+            submitter_id TEXT NOT NULL,
+            evidence_kind TEXT NOT NULL,
+            title TEXT NOT NULL,
+            artifact_ref TEXT,
+            content_sha256 TEXT,
+            note TEXT NOT NULL DEFAULT '',
+            created_at_utc TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_ves_voucher ON voucher_evidence_supplements(voucher_id);
+
+        CREATE TABLE IF NOT EXISTS voucher_recheck_sessions (
+            recheck_id TEXT PRIMARY KEY,
+            voucher_id TEXT NOT NULL,
+            reviewer_id TEXT NOT NULL,
+            started_at_utc TEXT NOT NULL,
+            start_revision_epoch_hash TEXT NOT NULL,
+            start_policy_epoch_hash TEXT NOT NULL,
+            status TEXT NOT NULL,
+            concluded_at_utc TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_vrs_voucher ON voucher_recheck_sessions(voucher_id);
+
+        CREATE TABLE IF NOT EXISTS voucher_recheck_conclusions (
+            conclusion_id TEXT PRIMARY KEY,
+            recheck_id TEXT NOT NULL UNIQUE,
+            voucher_id TEXT NOT NULL,
+            reviewer_id TEXT NOT NULL,
+            started_at_utc TEXT NOT NULL,
+            concluded_at_utc TEXT NOT NULL,
+            verdict TEXT NOT NULL,
+            reusable INTEGER NOT NULL,
+            valid INTEGER NOT NULL,
+            reason_codes_json TEXT NOT NULL,
+            issued_revision_epoch_hash TEXT NOT NULL,
+            start_revision_epoch_hash TEXT NOT NULL,
+            concluded_revision_epoch_hash TEXT NOT NULL,
+            issued_policy_epoch_hash TEXT NOT NULL,
+            start_policy_epoch_hash TEXT NOT NULL,
+            concluded_policy_epoch_hash TEXT NOT NULL,
+            basis_checks_json TEXT NOT NULL,
+            supplement_ids_json TEXT NOT NULL,
+            detail TEXT NOT NULL DEFAULT '',
+            created_at_utc TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_vrc_voucher ON voucher_recheck_conclusions(voucher_id, concluded_at_utc);
         """
     )
 
@@ -198,8 +265,11 @@ def export_manifest(
     export_path: Path,
     vouchers: Sequence[BasisSheetAuditRecord],
     invalidations: Sequence[InvalidationAuditRecord],
+    recheck_conclusions: Sequence[VoucherRecheckConclusion] = (),
+    supplements: Sequence[EvidenceSupplementRecord] = (),
+    citation_bindings: Sequence[CitationBasisBinding] = (),
 ) -> JournalExportSummary:
-    """Write atomic JSON audit manifest summarizing vouchers and invalidation events."""
+    """Write atomic JSON audit manifest summarizing vouchers, invalidations, and recheck trail."""
     payload = {
         "vouchers": [
             {
@@ -232,6 +302,36 @@ def export_manifest(
             }
             for i in invalidations
         ],
+        "citation_bindings": [
+            {
+                "voucher_id": b.voucher_id,
+                "rule_id": b.rule_id,
+                "ordinal": b.ordinal,
+                "row_version": b.row_version,
+                "revision_number": b.revision_number,
+                "status": b.status,
+                "effective_from": b.effective_from,
+                "effective_to": b.effective_to,
+                "raw_text_sha256": b.raw_text_sha256,
+            }
+            for b in citation_bindings
+        ],
+        "evidence_supplements": [
+            {
+                "supplement_id": s.supplement_id,
+                "voucher_id": s.voucher_id,
+                "received_at_utc": s.received_at_utc,
+                "submitter_id": s.submitter_id,
+                "evidence_kind": s.evidence_kind,
+                "title": s.title,
+                "artifact_ref": s.artifact_ref,
+                "content_sha256": s.content_sha256,
+                "note": s.note,
+                "created_at_utc": s.created_at_utc,
+            }
+            for s in supplements
+        ],
+        "recheck_conclusions": [_conclusion_to_manifest_dict(c) for c in recheck_conclusions],
     }
     atomic_write_json(export_path, payload)
     return JournalExportSummary(
@@ -240,3 +340,58 @@ def export_manifest(
         invalidation_count=len(invalidations),
         manifest_sha256=stable_sha256(payload)[:24],
     )
+
+
+def _check_to_dict(check: CitationBasisCheck) -> dict:
+    return {
+        "rule_id": check.rule_id,
+        "state": check.state,
+        "reusable": check.reusable,
+        "reason_codes": list(check.reason_codes),
+        "detail": check.detail,
+        "issued": {
+            "rule_id": check.issued.rule_id,
+            "ordinal": check.issued.ordinal,
+            "row_version": check.issued.row_version,
+            "revision_number": check.issued.revision_number,
+            "status": check.issued.status,
+            "effective_from": check.issued.effective_from,
+            "effective_to": check.issued.effective_to,
+            "raw_text_sha256": check.issued.raw_text_sha256,
+        },
+        "current": None
+        if check.current is None
+        else {
+            "rule_id": check.current.rule_id,
+            "row_version": check.current.row_version,
+            "revision_number": check.current.revision_number,
+            "status": check.current.status,
+            "effective_from": check.current.effective_from,
+            "effective_to": check.current.effective_to,
+            "raw_text_sha256": check.current.raw_text_sha256,
+        },
+    }
+
+
+def _conclusion_to_manifest_dict(c: VoucherRecheckConclusion) -> dict:
+    return {
+        "conclusion_id": c.conclusion_id,
+        "recheck_id": c.recheck_id,
+        "voucher_id": c.voucher_id,
+        "reviewer_id": c.reviewer_id,
+        "started_at_utc": c.started_at_utc,
+        "concluded_at_utc": c.concluded_at_utc,
+        "verdict": c.verdict,
+        "reusable": c.reusable,
+        "valid": c.valid,
+        "reason_codes": list(c.reason_codes),
+        "issued_revision_epoch_hash": c.issued_revision_epoch_hash,
+        "start_revision_epoch_hash": c.start_revision_epoch_hash,
+        "concluded_revision_epoch_hash": c.concluded_revision_epoch_hash,
+        "issued_policy_epoch_hash": c.issued_policy_epoch_hash,
+        "start_policy_epoch_hash": c.start_policy_epoch_hash,
+        "concluded_policy_epoch_hash": c.concluded_policy_epoch_hash,
+        "basis_checks": [_check_to_dict(chk) for chk in c.basis_checks],
+        "supplement_ids": list(c.supplement_ids),
+        "detail": c.detail,
+    }

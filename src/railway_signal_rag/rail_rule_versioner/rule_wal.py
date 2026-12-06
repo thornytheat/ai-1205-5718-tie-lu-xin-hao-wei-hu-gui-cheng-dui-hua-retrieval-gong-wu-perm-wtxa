@@ -243,6 +243,20 @@ def execute_optimistic_mutation(
             new_status = req.new_status or existing["status"]
             new_eff_to = req.new_effective_to if req.new_effective_to is not None else existing["effective_to"]
 
+            # A regulation correction (订正) may replace the clause text/title while keeping
+            # the same rule_id; the CAS row_version bump still advances the revision epoch.
+            if req.new_raw_text is not None and not req.new_raw_text.strip():
+                conn.execute("ROLLBACK;")
+                rules, acls, seq = load_rules_and_acls(conn)
+                return MutationOutcome(
+                    accepted=False,
+                    reason_code="ERR_INVALID_CORRECTION_PAYLOAD",
+                    rule_id=req.rule_id,
+                    current_version=cur_ver,
+                    snapshot=build_epoch_snapshot(rules, acls, seq),
+                    detail="new_raw_text must be a non-empty corrected clause text.",
+                )
+
             # Pre-commit half-open interval sanity check
             if new_eff_to is not None and new_eff_to <= existing["effective_from"]:
                 conn.execute("ROLLBACK;")
@@ -256,13 +270,22 @@ def execute_optimistic_mutation(
                     detail=f"effective_to ({new_eff_to}) must be strictly greater than effective_from.",
                 )
 
+            set_parts = ["status = ?", "effective_to = ?", "row_version = row_version + 1"]
+            update_params: list[object] = [new_status, new_eff_to]
+            if req.new_title is not None:
+                set_parts.append("title = ?")
+                update_params.append(req.new_title)
+            if req.new_raw_text is not None:
+                set_parts.append("raw_text = ?")
+                update_params.append(req.new_raw_text)
+            update_params.extend([req.rule_id, req.expected_version])
             cur = conn.execute(
-                """
+                f"""
                 UPDATE tech_rules
-                SET status = ?, effective_to = ?, row_version = row_version + 1
+                SET {", ".join(set_parts)}
                 WHERE rule_id = ? AND row_version = ?
                 """,
-                (new_status, new_eff_to, req.rule_id, req.expected_version),
+                update_params,
             )
             if cur.rowcount == 0:
                 conn.execute("ROLLBACK;")

@@ -38,6 +38,34 @@ def build_parser() -> argparse.ArgumentParser:
     r_cmd.add_argument("--effective-to", default=None)
     r_cmd.add_argument("--reason", default="CLI rule revocation")
 
+    c_cmd = sub.add_parser("correct", help="Correct a regulation clause text (订正) with optimistic version check")
+    c_cmd.add_argument("--rule-id", required=True)
+    c_cmd.add_argument("--expected-version", type=int, required=True)
+    c_cmd.add_argument("--new-text", required=True, help="Corrected authoritative clause text")
+    c_cmd.add_argument("--new-title", default=None)
+    c_cmd.add_argument("--reason", default="CLI regulation correction")
+
+    rc_cmd = sub.add_parser("recheck", help="Re-review a voucher at handover and print the conclusion + live readback")
+    rc_cmd.add_argument("--voucher-id", required=True)
+    rc_cmd.add_argument("--recheck-id", default=None, help="Idempotency key; reuse it on timeout retries")
+    rc_cmd.add_argument("--reviewer-id", default="OP-HANDOVER")
+    rc_cmd.add_argument("--as-of", default=None)
+
+    sp_cmd = sub.add_parser("supplement", help="Append a late-arriving evidence supplement to a voucher")
+    sp_cmd.add_argument("--voucher-id", required=True)
+    sp_cmd.add_argument("--submitter-id", required=True)
+    sp_cmd.add_argument("--kind", default="GENERAL_EVIDENCE", help="Evidence kind, e.g. MONITOR_CURVE_EXPORT")
+    sp_cmd.add_argument("--title", required=True)
+    sp_cmd.add_argument("--artifact-ref", default=None)
+    sp_cmd.add_argument("--content-sha256", default=None)
+    sp_cmd.add_argument("--note", default="")
+    sp_cmd.add_argument("--received-at", default=None)
+
+    sub.add_parser(
+        "handover",
+        help="Run the issue -> correct regulation -> read back conclusion acceptance scenario on samples",
+    )
+
     sub.add_parser("audit", help="Reconcile journal vouchers against current abolished rules and export manifest")
 
     s_cmd = sub.add_parser("serve", help="Launch stdlib HTTP JSON API server")
@@ -117,6 +145,62 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         print(serialize_json(result))
         return 0 if result["accepted"] else 2
+
+    if args.command == "correct":
+        result = engine.mutate_and_propagate(
+            RuleMutationRequest(
+                target_kind="TECH_RULE",
+                rule_id=args.rule_id,
+                expected_version=args.expected_version,
+                new_raw_text=args.new_text,
+                new_title=args.new_title,
+                reason=args.reason,
+            )
+        )
+        print(serialize_json(result))
+        return 0 if result["accepted"] else 2
+
+    if args.command == "recheck":
+        result = engine.recheck_voucher(
+            args.voucher_id,
+            reviewer_id=args.reviewer_id,
+            recheck_id=args.recheck_id,
+            as_of_utc=args.as_of,
+        )
+        print(serialize_json(result))
+        return 0
+
+    if args.command == "supplement":
+        result = engine.add_voucher_supplement(
+            args.voucher_id,
+            submitter_id=args.submitter_id,
+            evidence_kind=args.kind,
+            title=args.title,
+            artifact_ref=args.artifact_ref,
+            content_sha256=args.content_sha256,
+            note=args.note,
+            received_at_utc=args.received_at,
+        )
+        print(serialize_json(result))
+        return 0
+
+    if args.command == "handover":
+        result = engine.run_handover_recheck_scenario()
+        if args.json:
+            print(serialize_json(result))
+        else:
+            for chk in result["checks"]:
+                mark = "PASS" if chk["passed"] else "FAIL"
+                print(f"[{mark}] {chk['name']} :: {chk['detail']}")
+            vb = result["voucher"]
+            rb = result["readback_after_correction"]
+            print(f"voucher={vb['voucher_id']} target={vb['target_rule_id']}")
+            print(
+                f"readback.effective_verdict={rb['effective_verdict']} "
+                f"carry_forward_allowed={rb['carry_forward_allowed']}"
+            )
+            print(f"scenario_passed={result['scenario_passed']}")
+        return 0 if result["scenario_passed"] else 3
 
     if args.command == "audit":
         rules, _, snapshot = engine.versioner.get_snapshot()

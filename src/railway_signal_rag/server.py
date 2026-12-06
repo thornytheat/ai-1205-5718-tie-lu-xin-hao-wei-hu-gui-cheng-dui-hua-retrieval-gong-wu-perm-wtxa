@@ -9,7 +9,7 @@ from dataclasses import asdict
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from .depot_acl_pruner import RuleClauseAccess
 from .interlock_turn_parser import TurnUtterance
@@ -19,10 +19,14 @@ from .rail_rule_versioner import RuleMutationRequest
 ROUTE_CATALOG: tuple[dict[str, str], ...] = (
     {"method": "GET", "path": "/healthz", "summary": "Liveness probe and current WAL epoch snapshot"},
     {"method": "GET", "path": "/routes", "summary": "Structured JSON API route catalog"},
-    {"method": "GET", "path": "/api/v1/signal/journal", "summary": "List troubleshooting vouchers and invalidation events"},
+    {"method": "GET", "path": "/api/v1/signal/journal", "summary": "List troubleshooting vouchers, invalidation events, recheck trail"},
     {"method": "POST", "path": "/api/v1/signal/query", "summary": "Execute multi-turn RAG troubleshooting query"},
     {"method": "POST", "path": "/api/v1/signal/acl/prune", "summary": "Preview pre-retrieval depot ACL pruning"},
-    {"method": "POST", "path": "/api/v1/signal/rules/mutate", "summary": "Optimistic-locked rule abolition or ACL tightening"},
+    {"method": "POST", "path": "/api/v1/signal/rules/mutate", "summary": "Optimistic-locked rule abolition, correction, or ACL tightening"},
+    {"method": "POST", "path": "/api/v1/signal/recheck", "summary": "Idempotent handover re-review of a voucher (recheck_id retry safe)"},
+    {"method": "GET", "path": "/api/v1/signal/recheck", "summary": "Read back a voucher's recheck conclusions adjudicated against the live epoch"},
+    {"method": "POST", "path": "/api/v1/signal/voucher-supplements", "summary": "Append late-arriving evidence without rewriting the issuance basis"},
+    {"method": "POST", "path": "/api/v1/signal/handover-scenario", "summary": "Run issue -> correct regulation -> read back acceptance scenario on samples"},
     {"method": "POST", "path": "/api/v1/signal/degraded-check", "summary": "Execute degraded OOD/stale-version/revocation suite"},
 )
 
@@ -85,14 +89,43 @@ class SignalRagRequestHandler(BaseHTTPRequestHandler):
             rules, _, snapshot = engine.versioner.get_snapshot()
             abolished_ids = {r.rule_id for r in rules if r.status in {"ABOLISHED", "REVOKED", "SUPERSEDED"}}
             reconcile = engine.journal.reconcile(abolished_ids, snapshot.revision_epoch_hash)
+            rechecks = [
+                asdict(c)
+                for v in vouchers
+                for c in engine.journal.list_recheck_conclusions(v.voucher_id)
+            ]
+            supplements = [
+                asdict(s)
+                for v in vouchers
+                for s in engine.journal.list_evidence_supplements(v.voucher_id)
+            ]
             self._send_json(
                 HTTPStatus.OK,
                 {
                     "vouchers": [asdict(v) for v in vouchers],
                     "invalidations": [asdict(i) for i in invalidations],
+                    "recheck_conclusions": rechecks,
+                    "evidence_supplements": supplements,
                     "reconciliation": asdict(reconcile),
                 },
             )
+            return
+
+        if path == "/api/v1/signal/recheck":
+            query = parse_qs(urlparse(self.path).query)
+            voucher_id = (query.get("voucher_id") or [None])[0]
+            if not voucher_id:
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"error": "ERR_VOUCHER_ID_REQUIRED", "detail": "Query parameter voucher_id is required."},
+                )
+                return
+            try:
+                readback = engine.read_voucher_recheck(voucher_id)
+            except KeyError as exc:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "ERR_UNKNOWN_VOUCHER", "detail": str(exc)})
+                return
+            self._send_json(HTTPStatus.OK, readback)
             return
 
         self._send_json(HTTPStatus.NOT_FOUND, {"error": "ERR_ROUTE_NOT_FOUND", "path": path})
@@ -163,7 +196,10 @@ class SignalRagRequestHandler(BaseHTTPRequestHandler):
                     new_effect=body.get("new_effect"),
                     new_priority=int(body["new_priority"]) if body.get("new_priority") is not None else None,
                     new_max_clearance=body.get("new_max_clearance"),
+                    new_raw_text=body.get("new_raw_text"),
+                    new_title=body.get("new_title"),
                     reason=str(body.get("reason", "HTTP mutation")),
+                    actor_id=str(body.get("actor_id", "SYSTEM_ADMIN")),
                 )
             except (KeyError, TypeError, ValueError) as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "ERR_INVALID_MUTATION_PAYLOAD", "detail": str(exc)})
@@ -171,6 +207,50 @@ class SignalRagRequestHandler(BaseHTTPRequestHandler):
             outcome = engine.mutate_and_propagate(req)
             status = HTTPStatus.OK if outcome["accepted"] else HTTPStatus.CONFLICT
             self._send_json(status, outcome)
+            return
+
+        if path == "/api/v1/signal/recheck":
+            voucher_id = str(body.get("voucher_id", ""))
+            if not voucher_id:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "ERR_VOUCHER_ID_REQUIRED"})
+                return
+            try:
+                result = engine.recheck_voucher(
+                    voucher_id,
+                    reviewer_id=str(body.get("reviewer_id", "OP-HANDOVER")),
+                    recheck_id=body.get("recheck_id") or None,
+                    as_of_utc=body.get("as_of_utc"),
+                )
+            except KeyError as exc:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "ERR_UNKNOWN_VOUCHER", "detail": str(exc)})
+                return
+            self._send_json(HTTPStatus.OK, result)
+            return
+
+        if path == "/api/v1/signal/voucher-supplements":
+            voucher_id = str(body.get("voucher_id", ""))
+            if not voucher_id:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "ERR_VOUCHER_ID_REQUIRED"})
+                return
+            try:
+                record = engine.add_voucher_supplement(
+                    voucher_id,
+                    submitter_id=str(body.get("submitter_id", "OP-UNKNOWN")),
+                    evidence_kind=str(body.get("evidence_kind", "GENERAL_EVIDENCE")),
+                    title=str(body.get("title", "未命名补证")),
+                    artifact_ref=body.get("artifact_ref"),
+                    content_sha256=body.get("content_sha256"),
+                    note=str(body.get("note", "")),
+                    received_at_utc=body.get("received_at_utc"),
+                )
+            except KeyError as exc:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "ERR_UNKNOWN_VOUCHER", "detail": str(exc)})
+                return
+            self._send_json(HTTPStatus.CREATED, record)
+            return
+
+        if path == "/api/v1/signal/handover-scenario":
+            self._send_json(HTTPStatus.OK, engine.run_handover_recheck_scenario())
             return
 
         if path == "/api/v1/signal/degraded-check":

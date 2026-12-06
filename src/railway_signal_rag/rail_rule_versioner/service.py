@@ -93,3 +93,28 @@ class RailRuleVersionerService:
                 reason=reason,
             )
         )
+
+    def correct_rule(
+        self,
+        rule_id: str,
+        expected_version: int,
+        new_raw_text: str,
+        new_title: str | None = None,
+        reason: str = "Technical regulation corrigendum (订正)",
+    ) -> MutationOutcome:
+        """Correct a clause's authoritative text/title in place under optimistic version control.
+
+        The rule_id (and therefore the cited identity) stays stable while ``row_version``
+        and the revision epoch advance; voucher re-reviews detect the text fingerprint
+        drift and refuse to carry the old issuance basis forward.
+        """
+        return self.mutate(
+            RuleMutationRequest(
+                target_kind="TECH_RULE",
+                rule_id=rule_id,
+                expected_version=expected_version,
+                new_raw_text=new_raw_text,
+                new_title=new_title,
+                reason=reason,
+            )
+        )

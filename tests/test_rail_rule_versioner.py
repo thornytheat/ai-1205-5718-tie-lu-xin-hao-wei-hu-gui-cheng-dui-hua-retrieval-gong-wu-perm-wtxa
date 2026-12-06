@@ -129,6 +129,41 @@ class TestRailRuleVersioner(unittest.TestCase):
             self.assertEqual(rules[0].row_version, 2)
             self.assertGreaterEqual(snap.epoch_seq, 2)
 
+    def test_correct_rule_updates_text_and_advances_version_epoch(self) -> None:
+        """A regulation corrigendum keeps rule_id but replaces raw_text and bumps CAS version/epoch."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            svc = self._make_service(tmpdir)
+            _, _, before = svc.get_snapshot()
+            outcome = svc.correct_rule(
+                "TG-1",
+                expected_version=1,
+                new_raw_text="ZPW-2000A 订正后的阈值条文（235mV）。",
+                new_title="ZPW-2000A 测试规程（订正）",
+                reason="2026 规程订正",
+            )
+            self.assertTrue(outcome.accepted)
+            self.assertEqual(outcome.reason_code, "OK_MUTATION_COMMITTED")
+            self.assertEqual(outcome.current_version, 2)
+            self.assertNotEqual(before.revision_epoch_hash, outcome.snapshot.revision_epoch_hash)
+
+            rules, _, _ = svc.get_snapshot()
+            self.assertEqual(rules[0].row_version, 2)
+            self.assertIn("订正后的阈值", rules[0].raw_text)
+            self.assertIn("订正", rules[0].title)
+            self.assertEqual(rules[0].status, "ACTIVE")  # correction does not abolish
+
+            # Stale CAS submission against the post-correction version is rejected.
+            stale = svc.correct_rule(
+                "TG-1", expected_version=1, new_raw_text="陈旧订正提交"
+            )
+            self.assertFalse(stale.accepted)
+            self.assertEqual(stale.reason_code, "ERR_STALE_VERSION")
+
+            # Empty corrected text is rejected before commit.
+            empty = svc.correct_rule("TG-1", expected_version=2, new_raw_text="   ")
+            self.assertFalse(empty.accepted)
+            self.assertEqual(empty.reason_code, "ERR_INVALID_CORRECTION_PAYLOAD")
+
 
 if __name__ == "__main__":
     unittest.main()

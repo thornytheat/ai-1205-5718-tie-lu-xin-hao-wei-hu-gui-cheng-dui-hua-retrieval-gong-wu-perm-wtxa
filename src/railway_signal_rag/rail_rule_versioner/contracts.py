@@ -45,7 +45,7 @@ class VersionedAclState:
 
 @dataclass(frozen=True)
 class RuleMutationRequest:
-    """Optimistic-locked mutation request to abolish, supersede, or tighten a rule."""
+    """Optimistic-locked mutation request to abolish, supersede, tighten, or correct a rule."""
 
     target_kind: str  # "TECH_RULE" or "ACL_RULE"
     rule_id: str
@@ -55,6 +55,8 @@ class RuleMutationRequest:
     new_effect: str | None = None
     new_priority: int | None = None
     new_max_clearance: str | None = None
+    new_raw_text: str | None = None
+    new_title: str | None = None
     reason: str = ""
     actor_id: str = "SYSTEM_ADMIN"
 
